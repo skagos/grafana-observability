@@ -1,0 +1,214 @@
+# Promtail DaemonSet to collect logs from all pods in ingress-basic namespace
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: promtail-config-real
+  namespace: monitoring
+data:
+  config.yaml: |
+    server:
+      http_listen_port: 9080
+      grpc_listen_port: 0
+      log_level: "info"
+
+    positions:
+      filename: /run/promtail/positions.yaml
+
+    clients:
+      - url: http://loki-gateway.monitoring.svc.cluster.local/loki/api/v1/push
+        tenant_id: fake
+
+    scrape_configs:
+      # Scrape all pods in ingress-basic namespace
+      - job_name: kubernetes-pods-ingress-basic
+        kubernetes_sd_configs:
+          - role: pod
+            namespaces:
+              names:
+                - ingress-basic
+        
+        # Only scrape pods in ingress-basic namespace
+        relabel_configs:
+          # Keep only pods from ingress-basic namespace
+          - source_labels: [__meta_kubernetes_namespace]
+            action: keep
+            regex: ingress-basic
+          
+          # Pod metadata
+          - source_labels: [__meta_kubernetes_pod_name]
+            target_label: pod
+          - source_labels: [__meta_kubernetes_pod_container_name]
+            target_label: container
+          - source_labels: [__meta_kubernetes_namespace]
+            target_label: namespace
+          - source_labels: [__meta_kubernetes_pod_node_name]
+            target_label: node
+          - source_labels: [__meta_kubernetes_pod_uid]
+            target_label: pod_uid
+          
+          # Labels from pod annotations
+          - action: replace
+            source_labels: [__meta_kubernetes_pod_annotation_kubernetes_io_config_hash]
+            target_label: config_hash
+            regex: (.+)
+            replacement: $1
+          - action: labelmap
+            regex: __meta_kubernetes_pod_label_(.+)
+          
+          # Container runtime
+          - source_labels: [__meta_kubernetes_pod_container_runtime]
+            target_label: container_runtime
+          
+          # Log path
+          - action: replace
+            source_labels: [__meta_kubernetes_pod_uid, __meta_kubernetes_pod_container_name]
+            target_label: __path__
+            separator: /
+            replacement: /var/log/pods/*$1/*.log
+            regex: (.*)
+          
+          # Add a job label
+          - target_label: job
+            replacement: kubernetes-pods-ingress-basic
+        
+        pipeline_stages:
+          # Try to parse JSON logs first
+          - json:
+              expressions:
+                level: level
+                severity: severity
+                msg: msg
+                message: message
+                log: log
+          
+          # If JSON parsing succeeded and we have a level field, use it
+          - labels:
+              level: level
+              severity: severity
+          
+          # If not JSON, keep as raw text
+          - regex:
+              expression: '^(?P<timestamp>\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d+Z)\s+(?P<level>\w+)\s+(?P<message>.*)$'
+          
+          - labels:
+              level: level
+          
+          # Drop noisy health check logs (optional)
+          - drop:
+              source: message
+              expression: '.*/healthz.*|.*/readyz.*|"health check".*'
+              drop_counter_reason: health_checks
+
+---
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: promtail-ingress-basic
+  namespace: monitoring
+  labels:
+    app: promtail-ingress-basic
+spec:
+  selector:
+    matchLabels:
+      app: promtail-ingress-basic
+  template:
+    metadata:
+      labels:
+        app: promtail-ingress-basic
+    spec:
+      serviceAccountName: promtail-serviceaccount
+      containers:
+      - name: promtail
+        image: grafana/promtail:3.4.3
+        args:
+        - -config.file=/etc/promtail/config.yaml
+        - -client.external-labels=cluster=aks-cluster
+        env:
+        - name: HOSTNAME
+          valueFrom:
+            fieldRef:
+              fieldPath: spec.nodeName
+        volumeMounts:
+        - name: varlog
+          mountPath: /var/log
+        - name: dockercontainers
+          mountPath: /var/lib/docker/containers
+          readOnly: true
+        - name: podslogs
+          mountPath: /var/log/pods
+          readOnly: true
+        - name: promtail-config
+          mountPath: /etc/promtail
+        - name: promtail-positions
+          mountPath: /run/promtail
+        resources:
+          requests:
+            memory: 128Mi
+            cpu: 100m
+          limits:
+            memory: 256Mi
+            cpu: 200m
+        securityContext:
+          readOnlyRootFilesystem: true
+          runAsUser: 0
+          runAsGroup: 0
+      volumes:
+      - name: varlog
+        hostPath:
+          path: /var/log
+      - name: dockercontainers
+        hostPath:
+          path: /var/lib/docker/containers
+      - name: podslogs
+        hostPath:
+          path: /var/log/pods
+      - name: promtail-config
+        configMap:
+          name: promtail-config-real
+      - name: promtail-positions
+        emptyDir: {}
+      tolerations:
+      - operator: Exists
+
+---
+# ServiceAccount for Promtail
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: promtail-serviceaccount
+  namespace: monitoring
+
+---
+# ClusterRole for Promtail to read pod logs
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: promtail-clusterrole
+rules:
+- apiGroups: [""]
+  resources:
+  - nodes
+  - nodes/proxy
+  - services
+  - endpoints
+  - pods
+  verbs: ["get", "list", "watch"]
+- apiGroups: [""]
+  resources:
+  - pods/logs
+  verbs: ["get", "list", "watch"]
+
+---
+# ClusterRoleBinding
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: promtail-clusterrolebinding
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: promtail-clusterrole
+subjects:
+- kind: ServiceAccount
+  name: promtail-serviceaccount
+  namespace: monitoring
