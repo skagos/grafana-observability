@@ -1,0 +1,21 @@
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: spring-boot-app-monitor
+  # It is best practice to create the ServiceMonitor in the same namespace as the app it monitors [citation:1][citation:5].
+  namespace: ingress-basic
+  labels:                         
+    release: prometheus 
+spec:
+  selector:
+    matchLabels:
+      app: spring-metrics-monitor 
+
+  endpoints:
+    - port: metrics-port 
+      path: /actuator/prometheus
+      interval: 30s
+
+  namespaceSelector:
+    matchNames:
+      - ingress-basic
